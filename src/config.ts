@@ -19,6 +19,7 @@ export interface TeleCodexConfig {
   telegramBotToken: string;
   telegramAllowedUserIds: number[];
   telegramAllowedUserIdSet: Set<number>;
+  telegramChannelId?: number;
   workspace: string;
   maxFileSize: number;
   codexApiKey?: string;
@@ -32,6 +33,8 @@ export interface TeleCodexConfig {
   showTurnTokenUsage: boolean;
   enableTelegramLogin: boolean;
   enableTelegramReactions: boolean;
+  enableLifecycleNotifications: boolean;
+  enableCodexAppServerRuntime: boolean;
 }
 
 export function loadConfig(): TeleCodexConfig {
@@ -39,6 +42,7 @@ export function loadConfig(): TeleCodexConfig {
 
   const telegramBotToken = requireEnv("TELEGRAM_BOT_TOKEN");
   const telegramAllowedUserIds = parseAllowedUserIds(requireEnv("TELEGRAM_ALLOWED_USER_IDS"));
+  const telegramChannelId = parseOptionalTelegramChatId(optionalString(process.env.TELEGRAM_CHANNEL_ID));
   const workspace = resolveWorkspace();
   const maxFileSize = parseMaxFileSize(optionalString(process.env.MAX_FILE_SIZE));
   const codexApiKey = optionalString(process.env.CODEX_API_KEY);
@@ -66,11 +70,20 @@ export function loadConfig(): TeleCodexConfig {
     optionalString(process.env.ENABLE_TELEGRAM_REACTIONS),
     false,
   );
+  const enableLifecycleNotifications = parseBooleanEnv(
+    optionalString(process.env.ENABLE_LIFECYCLE_NOTIFICATIONS),
+    false,
+  );
+  const enableCodexAppServerRuntime = parseBooleanEnv(
+    optionalString(process.env.ENABLE_CODEX_APP_SERVER_RUNTIME),
+    false,
+  );
 
   return {
     telegramBotToken,
     telegramAllowedUserIds,
     telegramAllowedUserIdSet: new Set(telegramAllowedUserIds),
+    telegramChannelId,
     workspace,
     maxFileSize,
     codexApiKey,
@@ -84,6 +97,8 @@ export function loadConfig(): TeleCodexConfig {
     showTurnTokenUsage,
     enableTelegramLogin,
     enableTelegramReactions,
+    enableLifecycleNotifications,
+    enableCodexAppServerRuntime,
   };
 }
 
@@ -170,6 +185,19 @@ function parseAllowedUserIds(raw: string): number[] {
   }
 
   return ids;
+}
+
+function parseOptionalTelegramChatId(raw: string | undefined): number | undefined {
+  if (!raw) {
+    return undefined;
+  }
+
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed === 0) {
+    throw new Error(`Invalid Telegram chat id in TELEGRAM_CHANNEL_ID: ${raw}`);
+  }
+
+  return parsed;
 }
 
 function parseBooleanEnv(raw: string | undefined, defaultValue: boolean): boolean {

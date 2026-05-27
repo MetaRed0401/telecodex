@@ -22,15 +22,29 @@ import {
   findLaunchProfile,
   formatLaunchProfileBehavior,
   type CodexLaunchProfile,
+  type CodexSafetyPolicy,
 } from "./codex-launch.js";
+import {
+  CodexAppServerClient,
+  type AppServerNotification,
+  type AppServerRequest,
+} from "./codex-app-server-client.js";
+
+export interface CodexApprovalRequest {
+  method: string;
+  params?: unknown;
+}
+
+export type CodexApprovalResponse = { decision: "accept" | "acceptForSession" | "decline" | "cancel" };
 
 export interface CodexSessionCallbacks {
-  onTextDelta: (delta: string) => void;
+  onTextDelta: (delta: string, metadata?: { agentMessageId: string; startsNewMessage: boolean }) => void;
   onToolStart: (toolName: string, toolCallId: string) => void;
   onToolUpdate: (toolCallId: string, partialResult: string) => void;
   onToolEnd: (toolCallId: string, isError: boolean) => void;
   onAgentEnd: () => void;
   onTodoUpdate?: (items: Array<{ text: string; completed: boolean }>) => void;
+  onApprovalRequest?: (request: CodexApprovalRequest) => Promise<CodexApprovalResponse>;
   onTurnComplete?: (usage: {
     inputTokens: number;
     cachedInputTokens: number;
@@ -58,6 +72,19 @@ export interface CodexSessionInfo {
     cached: number;
     output: number;
   };
+  lastTurnTokens?: {
+    input: number;
+    cached: number;
+    output: number;
+  };
+  contextWindow?: {
+    model: string;
+    limit: number;
+    effectiveLimit: number;
+    used?: number;
+    remaining?: number;
+    percentUsed?: number;
+  };
 }
 
 export interface CreateOptions {
@@ -82,6 +109,11 @@ export class CodexSessionService {
   private currentLaunchProfile: CodexLaunchProfile;
   private activeThreadLaunchProfile: CodexLaunchProfile | null = null;
   private sessionTokens = { input: 0, cached: 0, output: 0 };
+  private lastTurnTokens: { input: number; cached: number; output: number } | undefined;
+  private appServerClient: CodexAppServerClient | null = null;
+  private appServerInitialized = false;
+  private appServerCurrentTurnId: string | null = null;
+  private appServerCallbacks: CodexSessionCallbacks | undefined;
 
   private constructor(private readonly config: TeleCodexConfig) {
     this.currentWorkspace = config.workspace;
@@ -144,6 +176,15 @@ export class CodexSessionService {
       info.sessionTokens = { ...this.sessionTokens };
     }
 
+    if (this.lastTurnTokens) {
+      info.lastTurnTokens = { ...this.lastTurnTokens };
+    }
+
+    const contextWindow = this.getContextWindowInfo(info.model);
+    if (contextWindow) {
+      info.contextWindow = contextWindow;
+    }
+
     return info;
   }
 
@@ -152,7 +193,7 @@ export class CodexSessionService {
   }
 
   hasActiveThread(): boolean {
-    return this.thread !== null;
+    return this.thread !== null || (this.config.enableCodexAppServerRuntime && this.currentThreadId !== null);
   }
 
   getCurrentWorkspace(): string {
@@ -160,6 +201,11 @@ export class CodexSessionService {
   }
 
   async prompt(input: CodexPromptInput, callbacks: CodexSessionCallbacks): Promise<void> {
+    if (this.config.enableCodexAppServerRuntime) {
+      await this.promptViaAppServer(input, callbacks);
+      return;
+    }
+
     if (!this.thread) {
       throw new Error("Codex thread is not initialized");
     }
@@ -170,10 +216,33 @@ export class CodexSessionService {
 
     const controller = new AbortController();
     this.abortController = controller;
-    let lastAgentText = "";
+    let hasEmittedAgentText = false;
+    const lastAgentTextByItemId = new Map<string, string>();
 
     // Track cumulative aggregated_output per command item to compute deltas.
     const lastCommandOutput = new Map<string, string>();
+
+    const emitAgentTextDelta = (item: Extract<ThreadEvent, { type: "item.started" | "item.updated" | "item.completed" }>["item"]): void => {
+      if (item.type !== "agent_message") {
+        return;
+      }
+
+      const previousText = lastAgentTextByItemId.get(item.id);
+      const delta = previousText === undefined ? item.text : computeTextDelta(previousText, item.text);
+      lastAgentTextByItemId.set(item.id, item.text);
+
+      if (!delta) {
+        return;
+      }
+
+      const startsNewMessage = previousText === undefined && hasEmittedAgentText;
+      const prefix = startsNewMessage ? "\n\n" : "";
+      callbacks.onTextDelta(`${prefix}${delta}`, {
+        agentMessageId: item.id,
+        startsNewMessage,
+      });
+      hasEmittedAgentText = true;
+    };
 
     try {
       const { events } = await this.thread.runStreamed(this.buildSdkInput(input), { signal: controller.signal });
@@ -186,13 +255,7 @@ export class CodexSessionService {
           case "item.updated": {
             const item = event.item;
             if (item.type === "agent_message") {
-              const delta = computeTextDelta(lastAgentText, item.text);
-              if (delta) {
-                lastAgentText = item.text;
-                callbacks.onTextDelta(delta);
-              } else {
-                lastAgentText = item.text;
-              }
+              emitAgentTextDelta(item);
             } else if (item.type === "command_execution") {
               if (event.type === "item.started") {
                 // Record baseline so the first item.updated delta is computed correctly.
@@ -221,11 +284,7 @@ export class CodexSessionService {
           case "item.completed": {
             const item = event.item;
             if (item.type === "agent_message") {
-              const delta = computeTextDelta(lastAgentText, item.text);
-              if (delta) {
-                callbacks.onTextDelta(delta);
-              }
-              lastAgentText = item.text;
+              emitAgentTextDelta(item);
             } else if (item.type === "command_execution") {
               // Pass any output that arrived only in the completion event (e.g. fast
               // commands that never fired item.updated).
@@ -266,6 +325,11 @@ export class CodexSessionService {
             this.sessionTokens.input += u.input_tokens;
             this.sessionTokens.cached += u.cached_input_tokens;
             this.sessionTokens.output += u.output_tokens;
+            this.lastTurnTokens = {
+              input: u.input_tokens,
+              cached: u.cached_input_tokens,
+              output: u.output_tokens,
+            };
             callbacks.onTurnComplete?.({
               inputTokens: u.input_tokens,
               cachedInputTokens: u.cached_input_tokens,
@@ -291,10 +355,45 @@ export class CodexSessionService {
 
   async abort(): Promise<void> {
     this.abortController?.abort();
+    if (this.config.enableCodexAppServerRuntime && this.currentThreadId && this.appServerCurrentTurnId) {
+      await this.getAppServerClient().request("turn/interrupt", {
+        threadId: this.currentThreadId,
+        turnId: this.appServerCurrentTurnId,
+      }).catch(() => undefined);
+    }
   }
 
   async newThread(workspace?: string, model?: string): Promise<CodexSessionInfo> {
     this.ensureIdle("start a new thread");
+
+    if (this.config.enableCodexAppServerRuntime) {
+      await this.ensureAppServerInitialized();
+      const effectiveWorkspace = workspace ?? this.currentWorkspace;
+      const effectiveModel = model ?? this.currentModel ?? this.config.codexModel;
+      const response = await this.getAppServerClient().request("thread/start", {
+        model: effectiveModel ?? null,
+        cwd: effectiveWorkspace,
+        runtimeWorkspaceRoots: [effectiveWorkspace],
+        approvalPolicy: this.currentLaunchProfile.approvalPolicy,
+        sandbox: this.currentLaunchProfile.sandboxMode,
+        serviceName: "telecodex",
+        config: this.currentReasoningEffort
+          ? { model_reasoning_effort: this.currentReasoningEffort }
+          : undefined,
+      });
+      const threadId = readString(readRecord(readRecord(response)?.thread)?.id);
+      if (!threadId) {
+        throw new Error("Codex app-server did not return a thread id.");
+      }
+      this.thread = null;
+      this.activeThreadLaunchProfile = this.currentLaunchProfile;
+      this.currentWorkspace = effectiveWorkspace;
+      this.currentThreadId = threadId;
+      if (model) {
+        this.currentModel = model;
+      }
+      return this.getInfo();
+    }
 
     const effectiveWorkspace = workspace ?? this.currentWorkspace;
     const effectiveModel = model ?? this.currentModel;
@@ -311,12 +410,46 @@ export class CodexSessionService {
   async resumeThread(threadId: string): Promise<CodexSessionInfo> {
     this.ensureIdle("resume a thread");
 
+    const record = getThread(threadId);
+    const workspace = record?.cwd ?? this.currentWorkspace;
+    const model = record?.model || this.currentModel;
+
+    if (this.config.enableCodexAppServerRuntime) {
+      this.resetAppServerClient();
+      await this.ensureAppServerInitialized();
+      await this.getAppServerClient().request("thread/resume", {
+        threadId,
+        cwd: workspace,
+        model: model ?? this.config.codexModel ?? null,
+        runtimeWorkspaceRoots: [workspace],
+        approvalPolicy: this.currentLaunchProfile.approvalPolicy,
+        sandbox: this.currentLaunchProfile.sandboxMode,
+        excludeTurns: true,
+      });
+      this.thread = null;
+      this.activeThreadLaunchProfile = this.currentLaunchProfile;
+      this.currentWorkspace = workspace;
+      this.currentThreadId = threadId;
+      this.lastTurnTokens = undefined;
+      if (model) {
+        this.currentModel = model;
+      }
+      return this.getInfo();
+    }
+
+    this.thread = null;
+    this.resetCodexClient();
     this.thread = this.getCodex().resumeThread(
       threadId,
-      this.buildThreadOptions(this.currentWorkspace, this.currentModel),
+      this.buildThreadOptions(workspace, model),
     );
     this.activeThreadLaunchProfile = this.currentLaunchProfile;
+    this.currentWorkspace = workspace;
     this.currentThreadId = threadId;
+    this.lastTurnTokens = undefined;
+    if (model) {
+      this.currentModel = model;
+    }
     return this.getInfo();
   }
 
@@ -326,6 +459,27 @@ export class CodexSessionService {
     const record = getThread(threadId);
     const workspace = record?.cwd ?? this.currentWorkspace;
     const model = record?.model || undefined;
+
+    if (this.config.enableCodexAppServerRuntime) {
+      await this.ensureAppServerInitialized();
+      await this.getAppServerClient().request("thread/resume", {
+        threadId,
+        cwd: workspace,
+        model: model ?? this.currentModel ?? this.config.codexModel ?? null,
+        runtimeWorkspaceRoots: [workspace],
+        approvalPolicy: this.currentLaunchProfile.approvalPolicy,
+        sandbox: this.currentLaunchProfile.sandboxMode,
+        excludeTurns: true,
+      });
+      this.thread = null;
+      this.activeThreadLaunchProfile = this.currentLaunchProfile;
+      this.currentWorkspace = workspace;
+      this.currentThreadId = threadId;
+      if (model) {
+        this.currentModel = model;
+      }
+      return this.getInfo();
+    }
 
     this.thread = this.getCodex().resumeThread(threadId, this.buildThreadOptions(workspace, model));
     this.activeThreadLaunchProfile = this.currentLaunchProfile;
@@ -354,7 +508,7 @@ export class CodexSessionService {
     return slug;
   }
 
-  setReasoningEffort(effort: ModelReasoningEffort): void {
+  setReasoningEffort(effort: ModelReasoningEffort | undefined): void {
     this.currentReasoningEffort = effort;
   }
 
@@ -384,16 +538,21 @@ export class CodexSessionService {
     this.thread = null;
     this.currentThreadId = null;
     this.activeThreadLaunchProfile = null;
+    this.resetAppServerClient();
   }
 
   private buildSdkInput(input: CodexPromptInput): Input {
+    const safetyInstructions = buildSafetyInstructions(this.activeThreadLaunchProfile ?? this.currentLaunchProfile);
     if (typeof input === "string") {
-      return input;
+      return safetyInstructions ? `${safetyInstructions}\n\n${input}` : input;
     }
 
     const parts: UserInput[] = [];
     const textParts: string[] = [];
 
+    if (safetyInstructions) {
+      textParts.push(safetyInstructions);
+    }
     if (input.stagedFileInstructions) {
       textParts.push(input.stagedFileInstructions);
     }
@@ -473,6 +632,294 @@ export class CodexSessionService {
       env: buildCodexEnv(this.config.codexApiKey),
     });
   }
+
+  private resetAppServerClient(): void {
+    this.appServerClient?.close();
+    this.appServerClient = null;
+    this.appServerInitialized = false;
+    this.appServerCurrentTurnId = null;
+    this.appServerCallbacks = undefined;
+  }
+
+  private async promptViaAppServer(input: CodexPromptInput, callbacks: CodexSessionCallbacks): Promise<void> {
+    if (!this.currentThreadId) {
+      throw new Error("Codex app-server thread is not initialized");
+    }
+
+    if (this.abortController) {
+      throw new Error("A Codex turn is already in progress");
+    }
+
+    await this.ensureAppServerInitialized(callbacks);
+
+    const controller = new AbortController();
+    this.abortController = controller;
+    const client = this.getAppServerClient(callbacks);
+    const unsubscribe = client.onNotification((notification) => {
+      this.handleAppServerNotification(notification, callbacks);
+    });
+
+    try {
+      const response = await client.request("turn/start", {
+        threadId: this.currentThreadId,
+        input: this.buildAppServerInput(input),
+        cwd: this.currentWorkspace,
+        runtimeWorkspaceRoots: [this.currentWorkspace],
+        approvalPolicy: this.currentLaunchProfile.approvalPolicy,
+        sandboxPolicy: this.buildAppServerSandboxPolicy(),
+        model: this.currentModel ?? this.config.codexModel ?? null,
+        effort: this.currentReasoningEffort ?? null,
+        summary: "auto",
+      });
+      this.appServerCurrentTurnId = readString(readRecord(readRecord(response)?.turn)?.id) ?? null;
+
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = (): void => {
+          reject(new Error("Codex turn was aborted."));
+        };
+        controller.signal.addEventListener("abort", onAbort, { once: true });
+        const done = client.onNotification((notification) => {
+          if (notification.method !== "turn/completed") {
+            return;
+          }
+
+          const params = readRecord(notification.params);
+          if (readString(params?.threadId) !== this.currentThreadId) {
+            return;
+          }
+
+          const turn = readRecord(params?.turn);
+          const status = readString(turn?.status);
+          controller.signal.removeEventListener("abort", onAbort);
+          done();
+          if (status === "failed") {
+            reject(new Error(readString(readRecord(turn?.error)?.message) ?? "Codex app-server turn failed."));
+            return;
+          }
+          resolve();
+        });
+      });
+    } finally {
+      unsubscribe();
+      this.appServerCurrentTurnId = null;
+      if (this.abortController === controller) {
+        this.abortController = null;
+      }
+    }
+  }
+
+  private getAppServerClient(callbacks?: CodexSessionCallbacks): CodexAppServerClient {
+    if (!this.appServerClient) {
+      this.appServerClient = new CodexAppServerClient({
+        cwd: this.currentWorkspace,
+        requestHandler: async (request) => this.handleAppServerRequest(request, this.appServerCallbacks),
+      });
+    }
+    if (callbacks) {
+      this.appServerCallbacks = callbacks;
+    }
+    return this.appServerClient;
+  }
+
+  private async ensureAppServerInitialized(callbacks?: CodexSessionCallbacks): Promise<void> {
+    if (this.appServerInitialized) {
+      return;
+    }
+    await this.getAppServerClient(callbacks).initialize();
+    this.appServerInitialized = true;
+  }
+
+  private async handleAppServerRequest(
+    request: AppServerRequest,
+    callbacks?: CodexSessionCallbacks,
+  ): Promise<unknown> {
+    if (
+      request.method === "item/commandExecution/requestApproval" ||
+      request.method === "item/fileChange/requestApproval"
+    ) {
+      console.log(`App-server approval request: ${request.method}`);
+      const response = await callbacks?.onApprovalRequest?.({
+        method: request.method,
+        params: request.params,
+      });
+      return response ?? { decision: "decline" };
+    }
+
+    if (request.method === "item/permissions/requestApproval") {
+      return { decision: "decline" };
+    }
+
+    return { decision: "cancel" };
+  }
+
+  private handleAppServerNotification(
+    notification: AppServerNotification,
+    callbacks: CodexSessionCallbacks,
+  ): void {
+    const params = readRecord(notification.params);
+    switch (notification.method) {
+      case "thread/started": {
+        const threadId = readString(readRecord(params?.thread)?.id);
+        if (threadId) {
+          this.currentThreadId = threadId;
+        }
+        break;
+      }
+      case "item/agentMessage/delta": {
+        const delta = readString(params?.delta);
+        const itemId = readString(params?.itemId) ?? "agent-message";
+        if (delta) {
+          callbacks.onTextDelta(delta, { agentMessageId: itemId, startsNewMessage: false });
+        }
+        break;
+      }
+      case "item/started": {
+        const item = readRecord(params?.item);
+        const id = readString(item?.id) ?? randomItemId();
+        const type = readString(item?.type);
+        if (type === "commandExecution") {
+          callbacks.onToolStart(readString(item?.command) ?? "shell", id);
+        } else if (type === "mcpToolCall") {
+          callbacks.onToolStart(`mcp:${readString(item?.server) ?? "unknown"}/${readString(item?.tool) ?? "tool"}`, id);
+        } else if (type === "contextCompaction") {
+          callbacks.onToolStart("context_compaction", id);
+        }
+        break;
+      }
+      case "item/commandExecution/outputDelta": {
+        const itemId = readString(params?.itemId);
+        const delta = readString(params?.delta);
+        if (itemId && delta) {
+          callbacks.onToolUpdate(itemId, delta);
+        }
+        break;
+      }
+      case "item/completed": {
+        const item = readRecord(params?.item);
+        const id = readString(item?.id) ?? randomItemId();
+        const type = readString(item?.type);
+        if (type === "commandExecution") {
+          const output = readString(item?.aggregatedOutput);
+          if (output) {
+            callbacks.onToolUpdate(id, output);
+          }
+          callbacks.onToolEnd(id, readString(item?.status) === "failed");
+        } else if (type === "fileChange") {
+          callbacks.onToolStart("file_change", id);
+          callbacks.onToolEnd(id, readString(item?.status) === "failed");
+        } else if (type === "mcpToolCall") {
+          callbacks.onToolEnd(id, readString(item?.status) === "failed");
+        }
+        break;
+      }
+      case "thread/tokenUsage/updated": {
+        const usage = readRecord(params?.tokenUsage);
+        const last = readRecord(usage?.last);
+        const input = readNumber(last?.inputTokens) ?? 0;
+        const cached = readNumber(last?.cachedInputTokens) ?? 0;
+        const output = readNumber(last?.outputTokens) ?? 0;
+        this.lastTurnTokens = { input, cached, output };
+        this.sessionTokens.input += input;
+        this.sessionTokens.cached += cached;
+        this.sessionTokens.output += output;
+        callbacks.onTurnComplete?.({
+          inputTokens: input,
+          cachedInputTokens: cached,
+          outputTokens: output,
+        });
+        break;
+      }
+      case "turn/completed":
+        callbacks.onAgentEnd();
+        break;
+      case "error": {
+        const message = readString(readRecord(params?.error)?.message) ?? readString(params?.message) ?? "Codex app-server error";
+        const id = `app-server-error-${Date.now()}`;
+        callbacks.onToolStart("app_server_error", id);
+        callbacks.onToolUpdate(id, message);
+        callbacks.onToolEnd(id, true);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  private buildAppServerInput(input: CodexPromptInput): Array<Record<string, unknown>> {
+    if (typeof input === "string") {
+      return [{ type: "text", text: input, text_elements: [] }];
+    }
+
+    const items: Array<Record<string, unknown>> = [];
+    const text = [input.stagedFileInstructions, input.text].filter(Boolean).join("\n\n");
+    if (text) {
+      items.push({ type: "text", text, text_elements: [] });
+    }
+    for (const imagePath of input.imagePaths ?? []) {
+      items.push({ type: "localImage", path: imagePath });
+    }
+    return items.length > 0 ? items : [{ type: "text", text: "", text_elements: [] }];
+  }
+
+  private buildAppServerSandboxPolicy(): Record<string, unknown> {
+    if (this.currentLaunchProfile.sandboxMode === "workspace-write") {
+      return {
+        type: "workspaceWrite",
+        writableRoots: [this.currentWorkspace],
+        networkAccess: false,
+        excludeTmpdirEnvVar: false,
+        excludeSlashTmp: false,
+      };
+    }
+    if (this.currentLaunchProfile.sandboxMode === "danger-full-access") {
+      return { type: "dangerFullAccess" };
+    }
+    return { type: "readOnly", networkAccess: false };
+  }
+
+  private getContextWindowInfo(model?: string): CodexSessionInfo["contextWindow"] | undefined {
+    const modelSlug = model ?? this.config.codexModel;
+    if (!modelSlug) {
+      return undefined;
+    }
+
+    const modelRecord = listModels().find((candidate) => candidate.slug === modelSlug);
+    const rawLimit = modelRecord?.contextWindow ?? modelRecord?.maxContextWindow;
+    if (!rawLimit) {
+      return undefined;
+    }
+
+    const percent = modelRecord?.effectiveContextWindowPercent ?? 100;
+    const effectiveLimit = Math.floor(rawLimit * (percent / 100));
+    const used = this.lastTurnTokens?.input;
+    const remaining = used === undefined ? undefined : Math.max(0, effectiveLimit - used);
+    const percentUsed = used === undefined ? undefined : Math.round((used / effectiveLimit) * 100);
+
+    return {
+      model: modelSlug,
+      limit: rawLimit,
+      effectiveLimit,
+      used,
+      remaining,
+      percentUsed,
+    };
+  }
+}
+
+function readRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" ? (value as Record<string, unknown>) : undefined;
+}
+
+function readString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function readNumber(value: unknown): number | undefined {
+  return typeof value === "number" ? value : undefined;
+}
+
+function randomItemId(): string {
+  return `item-${Math.random().toString(36).slice(2)}`;
 }
 
 function getLaunchProfile(config: TeleCodexConfig, profileId: string): CodexLaunchProfile {
@@ -481,6 +928,49 @@ function getLaunchProfile(config: TeleCodexConfig, profileId: string): CodexLaun
     throw new Error(`Unknown launch profile: ${profileId}`);
   }
   return profile;
+}
+
+function buildSafetyInstructions(profile: CodexLaunchProfile): string | undefined {
+  if (!profile.safetyPolicy) {
+    return undefined;
+  }
+
+  return profile.safetyPolicy === "full"
+    ? buildFullSafetyInstructions()
+    : buildRestrictSafetyInstructions();
+}
+
+function buildFullSafetyInstructions(): string {
+  return buildSafetyInstructionBlock(
+    "full",
+    [
+      "You are running in TeleCodex FULL mode with danger-full-access and approval_policy=never.",
+      "Root or sudo commands are pre-authorized when they are necessary for the user's request.",
+      "Before destructive deletion, create a practical backup first. If a backup is not practical, stop and ask the user for explicit confirmation before deleting.",
+      "Treat destructive deletion broadly: rm/unlink, recursive removal, truncation, overwrite-by-move, git clean/reset, database drops, package removals, and service data deletion.",
+      "Keep changes scoped to the user's request and report any destructive or root-level action clearly.",
+    ],
+  );
+}
+
+function buildRestrictSafetyInstructions(): string {
+  return buildSafetyInstructionBlock(
+    "restrict",
+    [
+      "You are running in TeleCodex RESTRICT mode with danger-full-access and approval_policy=never, but you must behave conservatively.",
+      "Do not run root or sudo commands unless the user explicitly confirms that specific action in the conversation.",
+      "Before destructive deletion, create a practical backup first. If a backup is not practical, stop and ask the user for explicit confirmation before deleting.",
+      "Treat destructive deletion broadly: rm/unlink, recursive removal, truncation, overwrite-by-move, git clean/reset, database drops, package removals, and service data deletion.",
+      "Prefer reversible edits, narrow commands, and workspace-local changes. Explain when you are stopping for confirmation.",
+    ],
+  );
+}
+
+function buildSafetyInstructionBlock(policy: CodexSafetyPolicy, lines: string[]): string {
+  return [
+    `TeleCodex launch safety policy: ${policy}.`,
+    ...lines,
+  ].join("\n");
 }
 
 function buildCodexEnv(apiKey?: string): Record<string, string> {
