@@ -8,8 +8,8 @@ import { escapeHTML } from "./format.js";
 
 const COMMAND_TIMEOUT_MS = 1800;
 const OUTPUT_LIMIT = 4000;
-const SDK_APPROVAL_BRIDGE_DETAIL =
-  "@openai/codex-sdk 0.133.0 exposes thread/turn/item events only. It does not expose approval request/response hooks.";
+const APP_SERVER_APPROVAL_BRIDGE_DETAIL =
+  "Codex app-server exposes approval server requests that TeleCodex can forward to Telegram inline buttons.";
 
 export type RuntimeDoctorReport = {
   instanceName: string;
@@ -120,8 +120,8 @@ export async function collectRuntimeDoctor(options: {
     },
     git: gitInfo,
     codex: {
-      approvalBridgeSupported: false,
-      approvalBridgeDetail: SDK_APPROVAL_BRIDGE_DETAIL,
+      approvalBridgeSupported: true,
+      approvalBridgeDetail: APP_SERVER_APPROVAL_BRIDGE_DETAIL,
     },
   };
 }
@@ -186,7 +186,7 @@ export function renderRuntimeDoctor(report: RuntimeDoctorReport): { html: string
     report.git.detail,
   ].filter((line): line is string => Boolean(line));
   const approvalLine = report.codex.approvalBridgeSupported
-    ? "approval bridge: supported"
+    ? `approval bridge: supported - ${report.codex.approvalBridgeDetail}`
     : `approval bridge: unsupported - ${report.codex.approvalBridgeDetail}`;
 
   const plain = [
@@ -214,7 +214,7 @@ export function renderRuntimeDoctor(report: RuntimeDoctorReport): { html: string
     "Secret env presence:",
     ...envLines.map((line) => `- ${line}`),
     "",
-    "Codex SDK:",
+    "Codex app-server:",
     `- ${approvalLine}`,
   ]
     .filter((line): line is string => line !== undefined)
@@ -242,7 +242,7 @@ export function renderRuntimeDoctor(report: RuntimeDoctorReport): { html: string
     `<pre>${escapeHTML(gitLines.map((line) => `- ${line}`).join("\n"))}</pre>`,
     "<b>Secret env presence</b>",
     `<pre>${escapeHTML(envLines.map((line) => `- ${line}`).join("\n"))}</pre>`,
-    "<b>Codex SDK</b>",
+    "<b>Codex app-server</b>",
     `<pre>${escapeHTML(`- ${approvalLine}`)}</pre>`,
   ].join("\n");
 

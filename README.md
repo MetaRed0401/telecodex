@@ -1,10 +1,13 @@
 # TeleCodex
 
-TeleCodex connects Telegram to the OpenAI Codex SDK so you can run Codex sessions from a private Telegram bot. It is designed for a personal developer workstation: Telegram provides the remote control surface, while Codex runs on the machine that has your repository, tools, and Codex authentication state.
+TeleCodex connects Telegram to Codex app-server so you can run Codex sessions from a private Telegram bot. It is designed for a personal developer workstation: Telegram provides the remote control surface, while Codex runs on the machine that has your repository, tools, and Codex authentication state.
 
 ## Highlights
 
 - Stream Codex replies back to Telegram while work is in progress.
+- Use Codex app-server as the primary runtime for turns, tool events, approvals, token usage, and compact.
+- Reinforce compaction with a two-stage flow: app-server native compact followed by Codex CLI PTY `/compact`.
+- Detect Codex auto-compaction events and optionally run the PTY compact reinforcement after the turn finishes.
 - Keep Telegram `typing` status active during long Codex turns.
 - Show tool activity as separate Telegram messages, including shell commands and file-change summaries.
 - Send text, voice, images, and documents into the active Codex session.
@@ -23,6 +26,20 @@ TeleCodex connects Telegram to the OpenAI Codex SDK so you can run Codex session
 - Codex authentication on the host machine, or a `CODEX_API_KEY` if you choose API-key based auth.
 
 For best results, install common developer tools such as `git`, `rg`, `fd`, `tree`, `fzf`, and any language-specific tools your projects require. When TeleCodex runs on the host, Codex can use the same tools that are available in your terminal.
+
+## Runtime Architecture
+
+TeleCodex is a Telegram control plane for Codex running on the same machine as your repositories. Telegram receives prompts, progress, tool activity, approvals, and final replies. Codex still runs locally through the Codex app-server and CLI session files under your Codex home.
+
+The recommended runtime path is:
+
+```text
+Telegram bot -> TeleCodex Node.js service -> Codex app-server -> local workspace/tools
+                                                |
+                                                +-> Codex CLI PTY for compact reinforcement
+```
+
+App-server is used for normal turns, tool/file-change streaming, approval requests, account/rate-limit status, and native compact. The CLI PTY path is used only where terminal parity matters, especially after compaction.
 
 ## Quick Start
 
@@ -59,6 +76,12 @@ Common settings:
 - `TOOL_VERBOSITY`: `all`, `summary`, `errors-only`, or `none`.
 - `ENABLE_LIFECYCLE_NOTIFICATIONS`: sends start and stop notifications.
 - `ENABLE_TELEGRAM_LOGIN`: enables `/login` and `/logout` from Telegram.
+- `ENABLE_CODEX_APP_SERVER_RUNTIME`: recommended `true`; set `false` only for the legacy SDK fallback.
+- `AUTO_COMPACT_ENABLED`: enables TeleCodex automatic compact checks.
+- `AUTO_COMPACT_CONTEXT_THRESHOLD`: context usage ratio or percentage that triggers auto compact, for example `0.80` or `80`.
+- `AUTO_COMPACT_AFTER_CODEX_AUTO_COMPACT`: when Codex auto-compacts during a turn, run CLI PTY compact reinforcement after the turn.
+- `AUTO_COMPACT_AFTER_EVERY_TURN`: check the threshold after every turn. This does not compact every turn by itself.
+- `AUTO_COMPACT_COOLDOWN_TURNS` and `AUTO_COMPACT_COOLDOWN_MINUTES`: cooldown for threshold-based auto compact.
 
 `TELECODEX_INSTANCE` is normally set by the service unit. Leave it empty in `.env` files unless you are running TeleCodex manually and need to force an instance name.
 
@@ -86,11 +109,11 @@ scripts/telecodex-service.sh start
 Useful service commands:
 
 ```bash
-telecodex list
-telecodex status
-telecodex logs default
-telecodex restart
-telecodex update
+telecodex-service list
+telecodex-service status
+telecodex-service logs default
+telecodex-service restart
+telecodex-service update
 ```
 
 The update command installs dependencies, builds the project, and restarts the selected service. During an update, TeleCodex writes a lock file under `.telecodex/` so another update does not start on top of it.
@@ -118,16 +141,16 @@ Multi-instance mode:
 Create and manage instances:
 
 ```bash
-telecodex add first
-telecodex add second
-telecodex add third
-telecodex list
-telecodex start first
-telecodex restart --all
-telecodex update first
-telecodex update --all
-telecodex logs second
-telecodex remove third
+telecodex-service add first
+telecodex-service add second
+telecodex-service add third
+telecodex-service list
+telecodex-service start first
+telecodex-service restart --all
+telecodex-service update first
+telecodex-service update --all
+telecodex-service logs second
+telecodex-service remove third
 ```
 
 When `.env.*` files exist, commands that can affect running services require either an explicit instance name or `--all`. This avoids accidentally updating, stopping, or restarting the wrong bot.
@@ -142,9 +165,9 @@ When `.env.*` files exist, commands that can affect running services require eit
 | `/help` | Show command help. |
 | `/new` | Start a new Codex session for the current Telegram context. |
 | `/status` | Show session, model, profile, queue, and workspace status. |
-| `/doctor` | Check the service runtime environment, PATH, tools, git/auth state, and SDK approval bridge support. |
+| `/doctor` | Check the service runtime environment, PATH, tools, git/auth state, and approval bridge support. |
 | `/locks` | Show known Git and TeleCodex runtime lock files without removing them. |
-| `/compact` | Run native Codex context compaction for the current thread. |
+| `/compact` | Run two-stage context compaction for the current thread. |
 | `/compact status` | Show compact availability and current context information. |
 | `/stop` | Abort the active Codex turn as quickly as possible. |
 | `/retry` | Retry the last prompt. |
@@ -190,6 +213,26 @@ Runtime metadata is stored under `.telecodex/`:
 
 Do not commit `.telecodex/`, `.env`, Codex credentials, Telegram tokens, or API keys.
 
+## Context Compact and Auto Compact
+
+Manual `/compact` uses two stages:
+
+```text
+1. app-server native compact on the active thread
+2. Codex CLI PTY `codex resume <thread>` followed by `/compact`
+```
+
+The second stage is intentional. It helps keep the CLI-backed session aligned with what you would expect from an interactive Codex terminal session.
+
+Auto compact has two triggers:
+
+- Codex app-server emits a context compaction event during a turn.
+- TeleCodex sees context usage at or above `AUTO_COMPACT_CONTEXT_THRESHOLD` after a turn.
+
+`AUTO_COMPACT_AFTER_EVERY_TURN=true` means “check after every turn.” It does not mean “compact after every turn.” If the threshold is not reached, no compact is run.
+
+Incoming Telegram prompts are queued while compact is running.
+
 ## Launch Profiles and Safety
 
 Launch profiles let you switch Codex behavior without editing `.env` each time. Profiles can define model, sandbox mode, approval policy, reasoning level, and a safety policy.
@@ -210,6 +253,8 @@ TOOL_VERBOSITY=summary
 
 Long shell commands are formatted as code blocks when possible. File changes, shell usage, and other tool summaries are labeled so they are easier to scan in Telegram.
 
+See `docs/runtime-architecture.md` and `docs/terminal-parity.md` for the deeper runtime model and the remaining differences from an interactive Codex terminal session.
+
 ## Docker
 
 Docker support is available, but it is not the recommended default for a personal workstation. A container needs its own tools, filesystem mounts, and Codex auth/session path.
@@ -226,7 +271,8 @@ Use Docker when isolation matters more than direct access to the host developer 
 ## Troubleshooting
 
 - Bot does not respond: check `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_IDS`, and service logs.
-- `/stop` feels delayed: make sure you are running a version with background Codex turn handling, then inspect `telecodex logs <instance>`.
+- `/stop` feels delayed: make sure you are running a version with background Codex turn handling, then inspect `telecodex-service logs <instance>`.
+- Auto compact does not run: confirm `ENABLE_CODEX_APP_SERVER_RUNTIME=true`, `AUTO_COMPACT_ENABLED=true`, and check `/status` for context usage availability.
 - Codex cannot access files: confirm the service user can read the workspace path.
 - Codex cannot find tools: install the tools on the host, or update the systemd PATH.
 - Multi-instance command is refused: specify an instance name or pass `--all`.

@@ -26,18 +26,19 @@ import {
   type CodexPromptInput,
   type CodexApprovalRequest,
   type CodexApprovalResponse,
+  type CodexRuntimeStatus,
   type CodexSessionCallbacks,
   type CodexSessionInfo,
   type CodexSessionService,
+  type CodexStatusDetails,
 } from "./codex-session.js";
-import { probeCodexAppServerStatus, type CodexAppServerProbeResult } from "./codex-app-server-probe.js";
 import { checkAuthStatus, clearAuthCache, startLogin, startLogout } from "./codex-auth.js";
+import { runCliPtyCompact } from "./codex-cli-pty-compact.js";
 import {
   findLaunchProfile,
   formatLaunchProfileBehavior,
   formatLaunchProfileLabel,
 } from "./codex-launch.js";
-import { runNativeCompact } from "./codex-native-compact.js";
 import { getThread } from "./codex-state.js";
 import type { TeleCodexConfig, ToolVerbosity } from "./config.js";
 import { contextKeyFromCtx, isTopicContextKey, parseContextKey, type TelegramContextKey } from "./context-key.js";
@@ -97,6 +98,13 @@ type ToolState = {
   messageId?: number;
   finalStatus?: RenderedText;
   lastUpdateMs?: number;
+};
+
+type AutoCompactReason = "codex-auto" | "threshold";
+
+type AutoCompactState = {
+  turnsSinceLastCompact: number;
+  lastCompactAtMs?: number;
 };
 
 type TextOptions = {
@@ -165,6 +173,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
   const lastPromptInput = new Map<TelegramContextKey, CodexPromptInput>();
   const promptQueues = new Map<TelegramContextKey, QueuedPrompt[]>();
   const compactAbortControllers = new Map<TelegramContextKey, AbortController>();
+  const autoCompactStates = new Map<TelegramContextKey, AutoCompactState>();
   const toolUpdateTimers = new Map<string, NodeJS.Timeout>();
   let nextQueuedPromptId = 1;
 
@@ -175,6 +184,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     pendingUnsafeLaunchConfirmations.delete(key);
     lastPromptInput.delete(key);
     promptQueues.delete(key);
+    autoCompactStates.delete(key);
   });
 
   const getBusyState = (
@@ -340,6 +350,211 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     runPromptInBackground(next.ctx, contextKey, next.chatId, session, next.input);
   };
 
+  const getAutoCompactState = (contextKey: TelegramContextKey): AutoCompactState => {
+    let state = autoCompactStates.get(contextKey);
+    if (!state) {
+      state = { turnsSinceLastCompact: 0 };
+      autoCompactStates.set(contextKey, state);
+    }
+    return state;
+  };
+
+  const markAutoCompactTurnCompleted = (contextKey: TelegramContextKey): void => {
+    getAutoCompactState(contextKey).turnsSinceLastCompact += 1;
+  };
+
+  const markAutoCompactCompleted = (contextKey: TelegramContextKey): void => {
+    const state = getAutoCompactState(contextKey);
+    state.turnsSinceLastCompact = 0;
+    state.lastCompactAtMs = Date.now();
+  };
+
+  const isAutoCompactCooldownActive = (contextKey: TelegramContextKey): boolean => {
+    const state = getAutoCompactState(contextKey);
+    if (config.autoCompactCooldownTurns > 0 && state.turnsSinceLastCompact < config.autoCompactCooldownTurns) {
+      return true;
+    }
+
+    if (config.autoCompactCooldownMinutes <= 0 || !state.lastCompactAtMs) {
+      return false;
+    }
+
+    return Date.now() - state.lastCompactAtMs < config.autoCompactCooldownMinutes * 60 * 1000;
+  };
+
+  const getAutoCompactDecision = (
+    contextKey: TelegramContextKey,
+    session: CodexSessionService,
+    codexAutoCompactObserved: boolean,
+  ): { shouldCompact: boolean; reason?: AutoCompactReason; detail?: string } => {
+    if (!config.autoCompactEnabled) {
+      return { shouldCompact: false };
+    }
+
+    const info = session.getInfo();
+    if (!info.threadId) {
+      return { shouldCompact: false };
+    }
+
+    if (codexAutoCompactObserved && config.autoCompactAfterCodexAutoCompact) {
+      return {
+        shouldCompact: true,
+        reason: "codex-auto",
+        detail: "Codex auto compact was observed during this turn.",
+      };
+    }
+
+    if (!config.autoCompactAfterEveryTurn && isAutoCompactCooldownActive(contextKey)) {
+      return { shouldCompact: false };
+    }
+
+    const percentUsed = info.contextWindow?.percentUsed;
+    if (percentUsed === undefined) {
+      return { shouldCompact: false };
+    }
+
+    const thresholdPercent = Math.round(config.autoCompactContextThreshold * 100);
+    if (percentUsed >= thresholdPercent) {
+      return {
+        shouldCompact: true,
+        reason: "threshold",
+        detail: `Context usage ${percentUsed}% >= ${thresholdPercent}%.`,
+      };
+    }
+
+    return { shouldCompact: false };
+  };
+
+  const formatAutoCompactReason = (reason: AutoCompactReason | undefined): string => {
+    switch (reason) {
+      case "codex-auto":
+        return "Codex auto compact event";
+      case "threshold":
+        return "context threshold";
+      default:
+        return "manual request";
+    }
+  };
+
+  const runTwoStageCompact = async (
+    ctx: Context,
+    contextKey: TelegramContextKey,
+    session: CodexSessionService,
+    options: {
+      automatic?: boolean;
+      reason?: AutoCompactReason;
+      detail?: string;
+      sendStepUpdates?: boolean;
+    } = {},
+  ): Promise<boolean> => {
+    const info = session.getInfo();
+    if (!info.threadId) {
+      if (!options.automatic) {
+        await safeReply(ctx, "No active Codex thread to compact yet. Send a prompt first.", {
+          fallbackText: "No active Codex thread to compact yet. Send a prompt first.",
+        });
+      }
+      return false;
+    }
+
+    const busyState = getBusyState(contextKey);
+    if (busyState.compacting) {
+      if (!options.automatic) {
+        await safeReply(ctx, "Compact is already running for this context.", {
+          fallbackText: "Compact is already running for this context.",
+        });
+      }
+      return false;
+    }
+
+    busyState.compacting = true;
+    const compactAbortController = new AbortController();
+    compactAbortControllers.set(contextKey, compactAbortController);
+    const reasonText = formatAutoCompactReason(options.reason);
+    const sendStepUpdates = options.sendStepUpdates ?? !options.automatic;
+
+    await safeReply(
+      ctx,
+      [
+        `<b>${options.automatic ? "Auto compact started." : "Compact started."}</b>`,
+        `<b>Reason:</b> <code>${escapeHTML(reasonText)}</code>`,
+        options.detail ? `<b>Detail:</b> <code>${escapeHTML(options.detail)}</code>` : undefined,
+        `<b>Thread:</b> <code>${escapeHTML(info.threadId)}</code>`,
+        "<b>Step:</b> <code>1/2 app-server native compact</code>",
+        "",
+        "Incoming messages during compact will be queued.",
+      ]
+        .filter((line): line is string => line !== undefined)
+        .join("\n"),
+      {
+        fallbackText: [
+          options.automatic ? "Auto compact started." : "Compact started.",
+          `Reason: ${reasonText}`,
+          options.detail ? `Detail: ${options.detail}` : undefined,
+          `Thread: ${info.threadId}`,
+          "Step: 1/2 app-server native compact",
+          "",
+          "Incoming messages during compact will be queued.",
+        ]
+          .filter((line): line is string => line !== undefined)
+          .join("\n"),
+      },
+    );
+
+    try {
+      const nativeResult = await session.compactCurrentThread({ signal: compactAbortController.signal });
+      registry.updateMetadata(contextKey, session);
+      if (sendStepUpdates) {
+        await safeReply(
+          ctx,
+          [
+            "<b>Native compact completed.</b>",
+            "<b>Step:</b> <code>2/2 Codex CLI PTY compact</code>",
+            `<b>Elapsed:</b> <code>${escapeHTML(formatDuration(nativeResult.elapsedMs))}</code>`,
+          ].join("\n"),
+          {
+            fallbackText: [
+              "Native compact completed.",
+              "Step: 2/2 Codex CLI PTY compact",
+              `Elapsed: ${formatDuration(nativeResult.elapsedMs)}`,
+            ].join("\n"),
+          },
+        );
+      }
+      const cliResult = await runCliPtyCompact(session.getInfo(), { signal: compactAbortController.signal });
+      await session.resumeThread(cliResult.threadId);
+      registry.updateMetadata(contextKey, session);
+      markAutoCompactCompleted(contextKey);
+      await safeReply(
+        ctx,
+        [
+          `<b>${options.automatic ? "Auto compact completed." : "Compact completed."}</b>`,
+          `<b>Thread:</b> <code>${escapeHTML(cliResult.threadId)}</code>`,
+          `<b>Native elapsed:</b> <code>${escapeHTML(formatDuration(nativeResult.elapsedMs))}</code>`,
+          `<b>CLI elapsed:</b> <code>${escapeHTML(formatDuration(cliResult.elapsedMs))}</code>`,
+        ].join("\n"),
+        {
+          fallbackText: [
+            options.automatic ? "Auto compact completed." : "Compact completed.",
+            `Thread: ${cliResult.threadId}`,
+            `Native elapsed: ${formatDuration(nativeResult.elapsedMs)}`,
+            `CLI elapsed: ${formatDuration(cliResult.elapsedMs)}`,
+          ].join("\n"),
+        },
+      );
+      return true;
+    } catch (error) {
+      await safeReply(ctx, `<b>Compact failed:</b> ${escapeHTML(friendlyErrorText(error))}`, {
+        fallbackText: `Compact failed: ${friendlyErrorText(error)}`,
+      });
+      return false;
+    } finally {
+      busyState.compacting = false;
+      compactAbortControllers.delete(contextKey);
+      drainNextQueuedPrompt(contextKey, session);
+    }
+  };
+
   const setReaction = async (ctx: Context, emoji: "👀" | "👍" | "❤" | "🔥" | "👏"): Promise<void> => {
     if (!config.enableTelegramReactions) {
       return;
@@ -449,6 +664,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     const channelChatId = config.telegramChannelId;
     const toolStates = new Map<string, ToolState>();
     const toolCounts = new Map<string, number>();
+    const assistantSegments: string[] = [];
     let accumulatedText = "";
     let responseMessageId: number | undefined;
     let responseMessagePromise: Promise<void> | undefined;
@@ -462,6 +678,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     let lastRenderedPlan = "";
     let planMessageSending = false;
     let lastTurnUsage: { inputTokens: number; cachedInputTokens: number; outputTokens: number } | undefined;
+    let codexAutoCompactObserved = false;
     let longRunningStatusTimer: NodeJS.Timeout | undefined;
     let longRunningStatusMessageId: number | undefined;
     let longRunningNoticeCount = 0;
@@ -612,6 +829,16 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     const renderPreview = (): RenderedChunk => {
       const previewText = buildStreamingPreview(accumulatedText);
       return renderStreamingMarkdownChunkWithinLimit(previewText);
+    };
+
+    const resetResponseState = (): void => {
+      accumulatedText = "";
+      responseMessageId = undefined;
+      responseMessagePromise = undefined;
+      lastRenderedText = "";
+      lastEditAt = 0;
+      isFlushing = false;
+      flushPending = false;
     };
 
     const buildFinalResponseText = (text: string): string => {
@@ -770,6 +997,26 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       }
     };
 
+    const closeCurrentAssistantSegment = async (): Promise<void> => {
+      const segmentText = accumulatedText.trim();
+      if (!segmentText) {
+        return;
+      }
+
+      clearFlushTimer();
+      if (responseMessagePromise) {
+        try {
+          await responseMessagePromise;
+        } catch {
+          // Fall back to sending the finalized segment below.
+        }
+      }
+
+      await deliverRenderedChunks(splitMarkdownForTelegram(segmentText));
+      assistantSegments.push(segmentText);
+      resetResponseState();
+    };
+
     const mirrorFinalResponseToChannel = async (text: string): Promise<void> => {
       if (channelChatId === undefined) {
         return;
@@ -806,6 +1053,12 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
 
       const finalText = buildFinalResponseText(accumulatedText);
       if (!finalText) {
+        if (assistantSegments.length > 0) {
+          await removeAbortKeyboard();
+          await mirrorFinalResponseToChannel(assistantSegments.join("\n\n"));
+          return;
+        }
+
         const html = "<b>✅ Done</b>";
         const plainText = "✅ Done";
 
@@ -820,7 +1073,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       }
 
       await deliverRenderedChunks(splitMarkdownForTelegram(finalText));
-      await mirrorFinalResponseToChannel(finalText);
+      await mirrorFinalResponseToChannel([...assistantSegments, finalText].join("\n\n"));
     };
 
     const callbacks: CodexSessionCallbacks = {
@@ -872,6 +1125,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
         const messageText = renderToolStartMessage(toolName);
 
         void (async () => {
+          await closeCurrentAssistantSegment();
           const message = await sendTextMessage(bot.api, chatId, messageText.text, {
             parseMode: messageText.parseMode,
             fallbackText: messageText.fallbackText,
@@ -980,6 +1234,9 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       onTurnComplete: (usage) => {
         lastTurnUsage = usage;
       },
+      onContextCompaction: () => {
+        codexAutoCompactObserved = true;
+      },
       onApprovalRequest: (request) => requestTelegramApproval(ctx, chatId, messageThreadId, request),
       onAgentEnd: () => {
         void finalizeResponse().catch((error) => {
@@ -1020,6 +1277,16 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       await session.prompt(userInput, callbacks);
       updateSessionMetadata(contextKey, session);
       await finalizeResponse();
+      markAutoCompactTurnCompleted(contextKey);
+      const autoCompact = getAutoCompactDecision(contextKey, session, codexAutoCompactObserved);
+      if (autoCompact.shouldCompact) {
+        await runTwoStageCompact(ctx, contextKey, session, {
+          automatic: true,
+          reason: autoCompact.reason,
+          detail: autoCompact.detail,
+          sendStepUpdates: false,
+        });
+      }
       const info = session.getInfo();
       console.log(
         `Prompt completed instance=${instanceName} context=${contextKey} thread=${info.threadId ?? "none"} durationMs=${Date.now() - promptStartedAt}`,
@@ -1174,40 +1441,32 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
 
     const { contextKey, session } = contextSession;
     const authStatus = await checkAuthStatus(config.codexApiKey);
-    const info = session.getInfo();
     const busy = isBusy(contextKey);
     const processing = session.isProcessing();
     const busyState = getBusyState(contextKey);
     const queueCount = promptQueues.get(contextKey)?.length ?? 0;
     const compactState = busyState.compacting ? "running" : "ready";
-    const runtimeBackend = config.enableCodexAppServerRuntime ? "app-server experimental" : "SDK exec";
+    const runtimeStatus = session.getRuntimeStatus();
+    const runtimeBackend = runtimeStatus.backend === "app-server" ? "app-server" : "SDK fallback";
+    const statusDetails = await session.getStatusDetails();
+    const info = session.getInfo();
     const approvalBridge = renderApprovalBridgeStatus(info, config.enableCodexAppServerRuntime);
-    const appServerProbe = await probeCodexAppServerStatus(info);
-
-    const plainLines = [
-      `Codex status: ${authStatus.authenticated ? "authenticated" : "not authenticated"}`,
-      `Auth method: ${authStatus.method}`,
-      `Runtime backend: ${runtimeBackend}`,
-      `Runtime: ${busy ? "busy" : "idle"}${processing ? " (processing prompt)" : ""}`,
-      `Compact: native app-server (${compactState})`,
-      `Approval bridge: ${approvalBridge.plain}`,
-      `App-server probe: ${formatAppServerProbePlain(appServerProbe)}`,
-      `Queued prompts: ${queueCount}`,
-      "",
-      renderSessionInfoPlain(info, instanceName),
-    ];
-    const htmlLines = [
-      `<b>Codex status:</b> ${authStatus.authenticated ? "authenticated" : "not authenticated"}`,
-      `<b>Auth method:</b> <code>${escapeHTML(authStatus.method)}</code>`,
-      `<b>Runtime backend:</b> <code>${escapeHTML(runtimeBackend)}</code>`,
-      `<b>Runtime:</b> <code>${escapeHTML(busy ? "busy" : "idle")}</code>${processing ? " <i>(processing prompt)</i>" : ""}`,
-      `<b>Compact:</b> <code>native app-server (${escapeHTML(compactState)})</code>`,
-      `<b>Approval bridge:</b> <code>${escapeHTML(approvalBridge.html)}</code>`,
-      `<b>App-server probe:</b> <code>${escapeHTML(formatAppServerProbePlain(appServerProbe))}</code>`,
-      `<b>Queued prompts:</b> <code>${queueCount}</code>`,
-      "",
-      renderSessionInfoHTML(info, instanceName),
-    ];
+    const appServerStatus = formatRuntimeStatusPlain(runtimeStatus);
+    const rendered = renderMobileStatus({
+      authStatus: authStatus.authenticated ? "authenticated" : "not authenticated",
+      authMethod: authStatus.method,
+      runtimeBackend,
+      runtime: `${busy ? "busy" : "idle"}${processing ? " (processing)" : ""}`,
+      compactState,
+      approvalBridge: approvalBridge.plain,
+      appServerStatus,
+      queueCount,
+      instanceName,
+      info,
+      statusDetails,
+    });
+    const plainLines = rendered.plainLines;
+    const htmlLines = rendered.htmlLines;
 
     if (!authStatus.authenticated) {
       plainLines.splice(3, 0, `Auth detail: ${authStatus.detail}`);
@@ -1254,15 +1513,15 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       await safeReply(
         ctx,
         [
-          "<b>Native compact preview is not available.</b>",
+          "<b>Compact preview is not available.</b>",
           "",
-          "This command uses Codex app-server <code>thread/compact/start</code> for the active thread.",
+          "This command runs app-server native compact, then Codex CLI <code>/compact</code> through PTY.",
         ].join("\n"),
         {
           fallbackText: [
-            "Native compact preview is not available.",
+            "Compact preview is not available.",
             "",
-            "This command uses Codex app-server thread/compact/start for the active thread.",
+            "This command runs app-server native compact, then Codex CLI /compact through PTY.",
           ].join("\n"),
         },
       );
@@ -1270,13 +1529,6 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     }
 
     const busyState = getBusyState(contextKey);
-    if (busyState.compacting) {
-      await safeReply(ctx, "Native compact is already running for this context.", {
-        fallbackText: "Native compact is already running for this context.",
-      });
-      return;
-    }
-
     if (session.isProcessing() || busyState.processing) {
       await safeReply(ctx, "Cannot compact while a Codex turn is running. Use /stop first if needed.", {
         fallbackText: "Cannot compact while a Codex turn is running. Use /stop first if needed.",
@@ -1284,72 +1536,10 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       return;
     }
 
-    if (!info.threadId) {
-      await safeReply(ctx, "No active Codex thread to compact yet. Send a prompt first.", {
-        fallbackText: "No active Codex thread to compact yet. Send a prompt first.",
-      });
-      return;
-    }
-
-    busyState.compacting = true;
-    const compactAbortController = new AbortController();
-    compactAbortControllers.set(contextKey, compactAbortController);
-
-    await safeReply(
-      ctx,
-      [
-        "<b>Native compact started.</b>",
-        `<b>Thread:</b> <code>${escapeHTML(info.threadId)}</code>`,
-        "",
-        "Incoming messages during compact will be queued.",
-      ].join("\n"),
-      {
-        fallbackText: [
-          "Native compact started.",
-          `Thread: ${info.threadId}`,
-          "",
-          "Incoming messages during compact will be queued.",
-        ].join("\n"),
-      },
-    );
-
     void (async () => {
-      try {
-        const result = await runNativeCompact(info, { signal: compactAbortController.signal });
-        await session.resumeThread(result.threadId);
-        registry.updateMetadata(contextKey, session);
-        await safeReply(
-          ctx,
-          [
-            "<b>Native compact completed.</b>",
-            `<b>Thread:</b> <code>${escapeHTML(result.threadId)}</code>`,
-            result.turnId ? `<b>Turn:</b> <code>${escapeHTML(result.turnId)}</code>` : undefined,
-            `<b>Elapsed:</b> <code>${escapeHTML(formatDuration(result.elapsedMs))}</code>`,
-          ]
-            .filter((line): line is string => line !== undefined)
-            .join("\n"),
-          {
-            fallbackText: [
-              "Native compact completed.",
-              `Thread: ${result.threadId}`,
-              result.turnId ? `Turn: ${result.turnId}` : undefined,
-              `Elapsed: ${formatDuration(result.elapsedMs)}`,
-            ]
-              .filter((line): line is string => line !== undefined)
-              .join("\n"),
-          },
-        );
-      } catch (error) {
-        await safeReply(ctx, `<b>Native compact failed:</b> ${escapeHTML(friendlyErrorText(error))}`, {
-          fallbackText: `Native compact failed: ${friendlyErrorText(error)}`,
-        });
-      } finally {
-        busyState.compacting = false;
-        compactAbortControllers.delete(contextKey);
-        drainNextQueuedPrompt(contextKey, session);
-      }
+      await runTwoStageCompact(ctx, contextKey, session, { sendStepUpdates: true });
     })().catch((error) => {
-      console.error("Native compact failed:", error);
+      console.error("Compact failed:", error);
     });
   });
 
@@ -3020,7 +3210,8 @@ function renderCompactStatusPlain(info: CodexSessionInfo): string {
     `Model: ${info.model ?? "(default)"}`,
     `Reasoning effort: ${info.reasoningEffort ?? "(default)"}`,
     "",
-    "Native compact: app-server thread/compact/start",
+    "Step 1: app-server native compact",
+    "Step 2: Codex CLI PTY /compact",
     "Preview: not available through native compact",
     "Queue: incoming text is queued while compact is running",
   ].join("\n");
@@ -3035,7 +3226,8 @@ function renderCompactStatusHTML(info: CodexSessionInfo): string {
     `<b>Model:</b> <code>${escapeHTML(info.model ?? "(default)")}</code>`,
     `<b>Reasoning effort:</b> <code>${escapeHTML(info.reasoningEffort ?? "(default)")}</code>`,
     "",
-    "<b>Native compact:</b> app-server <code>thread/compact/start</code>",
+    "<b>Step 1:</b> app-server native compact",
+    "<b>Step 2:</b> Codex CLI PTY <code>/compact</code>",
     "<b>Preview:</b> not available through native compact",
     "<b>Queue:</b> incoming text is queued while compact is running",
   ].join("\n");
@@ -3092,6 +3284,84 @@ function renderSessionInfoHTML(info: CodexSessionInfo, instanceName?: string): s
   ]
     .filter((line): line is string => Boolean(line))
     .join("\n");
+}
+
+function renderMobileStatus(options: {
+  authStatus: string;
+  authMethod: string;
+  runtimeBackend: string;
+  runtime: string;
+  compactState: string;
+  approvalBridge: string;
+  appServerStatus: string;
+  queueCount: number;
+  instanceName?: string;
+  info: CodexSessionInfo;
+  statusDetails: CodexStatusDetails;
+}): { plainLines: string[]; htmlLines: string[] } {
+  const info = options.info;
+  const details = options.statusDetails;
+  const account = details.account ? formatAccountStatus(details.account) : "unknown";
+  const context = info.contextWindow ? formatContextWindowValue(info.contextWindow) : "usage unavailable";
+  const thread = shortId(info.threadId);
+  const session = shortId(details.thread?.sessionId);
+  const model = info.reasoningEffort ? `${info.model ?? "(default)"} · ${info.reasoningEffort}` : info.model ?? "(default)";
+  const appServer = summarizeAppServerStatus(options.appServerStatus);
+  const approvals = summarizeApprovalBridge(options.approvalBridge, info.approvalPolicy);
+  const agents = formatAgentsSummary(details.thread?.instructionSources ?? []);
+  const limits = formatRateLimitsCompact(details.rateLimits);
+
+  const plainLines = [
+    "Codex status",
+    `Auth: ${options.authStatus} (${options.authMethod})`,
+    `Account: ${account}`,
+    "",
+    "Session",
+    `Instance: ${options.instanceName ?? "default"} · Queue: ${options.queueCount}`,
+    `Thread: ${thread}${session ? ` · Session: ${session}` : ""}`,
+    `Workspace: ${info.workspace}`,
+    `Model: ${model}`,
+    `Context: ${context}`,
+    "",
+    "Runtime",
+    `State: ${options.runtime} · ${options.runtimeBackend}`,
+    `App-server: ${appServer}`,
+    `Launch: ${info.launchProfileLabel} · ${info.launchProfileBehavior}`,
+    `Compact: ${options.compactState} · Approval: ${approvals}`,
+    details.thread?.approvalsReviewer ? `Reviewer: ${details.thread.approvalsReviewer}` : undefined,
+    agents ? `Agents: ${agents}` : undefined,
+    limits.length > 0 ? "" : undefined,
+    ...limits,
+    details.error ? `Warning: ${details.error}` : undefined,
+  ].filter((line): line is string => line !== undefined);
+
+  const htmlLines = [
+    "<b>Codex status</b>",
+    `<b>Auth:</b> <code>${escapeHTML(options.authStatus)} (${escapeHTML(options.authMethod)})</code>`,
+    `<b>Account:</b> <code>${escapeHTML(account)}</code>`,
+    "",
+    "<b>Session</b>",
+    `<b>Instance:</b> <code>${escapeHTML(options.instanceName ?? "default")}</code> · <b>Queue:</b> <code>${options.queueCount}</code>`,
+    `<b>Thread:</b> <code>${escapeHTML(thread)}</code>${session ? ` · <b>Session:</b> <code>${escapeHTML(session)}</code>` : ""}`,
+    `<b>Workspace:</b> <code>${escapeHTML(info.workspace)}</code>`,
+    `<b>Model:</b> <code>${escapeHTML(model)}</code>`,
+    `<b>Context:</b> <code>${escapeHTML(context)}</code>`,
+    "",
+    "<b>Runtime</b>",
+    `<b>State:</b> <code>${escapeHTML(options.runtime)} · ${escapeHTML(options.runtimeBackend)}</code>`,
+    `<b>App-server:</b> <code>${escapeHTML(appServer)}</code>`,
+    `<b>Launch:</b> <code>${escapeHTML(`${info.launchProfileLabel} · ${info.launchProfileBehavior}`)}</code>`,
+    `<b>Compact:</b> <code>${escapeHTML(options.compactState)}</code> · <b>Approval:</b> <code>${escapeHTML(approvals)}</code>`,
+    details.thread?.approvalsReviewer
+      ? `<b>Reviewer:</b> <code>${escapeHTML(details.thread.approvalsReviewer)}</code>`
+      : undefined,
+    agents ? `<b>Agents:</b> <code>${escapeHTML(agents)}</code>` : undefined,
+    limits.length > 0 ? "" : undefined,
+    ...limits.map((line) => `<code>${escapeHTML(line)}</code>`),
+    details.error ? `<b>Warning:</b> <code>${escapeHTML(details.error)}</code>` : undefined,
+  ].filter((line): line is string => line !== undefined);
+
+  return { plainLines, htmlLines };
 }
 
 function isReasoningEffortOption(value: string): value is ModelReasoningEffort | "default" {
@@ -3240,6 +3510,22 @@ export function formatToolDisplayLabel(toolName: string): { icon: string; title:
     return { icon: "📝", title: "File change", kind: "file_change", detail: "workspace edits" };
   }
 
+  if (toolName === "context_compaction") {
+    return { icon: "🗜️", title: "Context compact", kind: "compact", detail: "conversation history compaction" };
+  }
+
+  if (toolName === "reasoning") {
+    return { icon: "🧠", title: "Reasoning", kind: "reasoning", detail: "summary stream" };
+  }
+
+  if (toolName === "app_server_warning") {
+    return { icon: "⚠️", title: "App-server warning", kind: "warning", detail: "runtime warning" };
+  }
+
+  if (toolName === "app_server_error") {
+    return { icon: "⚠️", title: "App-server error", kind: "error", detail: "runtime error" };
+  }
+
   if (toolName === "⚠️ error") {
     return { icon: "⚠️", title: "Tool error", kind: "error", detail: "runtime error" };
   }
@@ -3252,6 +3538,12 @@ export function formatToolDisplayLabel(toolName: string): { icon: string; title:
     const descriptor = toolName.slice("mcp:".length);
     const [server = "mcp", tool = descriptor] = descriptor.split("/");
     return { icon: "🧩", title: "MCP tool", kind: "mcp", detail: `${server}/${tool}` };
+  }
+
+  if (toolName.startsWith("dynamic:")) {
+    const descriptor = toolName.slice("dynamic:".length);
+    const [namespace = "tool", tool = descriptor] = descriptor.split("/");
+    return { icon: "🧰", title: "Dynamic tool", kind: "dynamic", detail: `${namespace}/${tool}` };
   }
 
   return { icon: "💻", title: "Shell command", kind: "bash", detail: normalizeShellToolName(toolName) };
@@ -3371,16 +3663,31 @@ function formatLastTurnTokensPlain(tokens: SessionTokenSummary): string {
 }
 
 function formatContextWindowValue(context: ContextWindowSummary): string {
-  const base = `effective: ${context.effectiveLimit}/${context.limit}`;
+  const base = `effective: ${formatTokenCount(context.effectiveLimit)}/${formatTokenCount(context.limit)}`;
   if (context.used === undefined || context.remaining === undefined || context.percentUsed === undefined) {
-    return `${base} · last input: pending`;
+    return `${base} · usage unavailable until next turn`;
   }
 
-  return `${base} · last input: ${context.used} (${context.percentUsed}%) · left approx: ${context.remaining}`;
+  const leftPercent = Math.max(0, 100 - context.percentUsed);
+  return `${leftPercent}% left (${formatTokenCount(context.used)} used / ${formatTokenCount(context.effectiveLimit)})`;
 }
 
 function formatContextWindowPlain(context: ContextWindowSummary): string {
   return `Context usage: ${formatContextWindowValue(context)}`;
+}
+
+function formatTokenCount(value: number): string {
+  if (value >= 1_000_000) {
+    return `${trimTrailingZero((value / 1_000_000).toFixed(1))}M`;
+  }
+  if (value >= 1_000) {
+    return `${Math.round(value / 1_000)}K`;
+  }
+  return String(value);
+}
+
+function trimTrailingZero(value: string): string {
+  return value.endsWith(".0") ? value.slice(0, -2) : value;
 }
 
 function renderApprovalBridgeStatus(
@@ -3415,7 +3722,9 @@ function renderApprovalRequest(request: CodexApprovalRequest): { html: string; p
       ? "Codex approval requested: command"
       : request.method === "item/fileChange/requestApproval"
         ? "Codex approval requested: file change"
-        : "Codex approval requested";
+        : request.method === "item/permissions/requestApproval"
+          ? "Codex approval requested: permission"
+          : "Codex approval requested";
   const detail = command ?? grantRoot ?? reason ?? request.method;
 
   const plain = [
@@ -3451,29 +3760,223 @@ function truncateForTelegramPre(value: string, maxLength: number): string {
   return value.length > maxLength ? `${value.slice(0, maxLength)}...` : value;
 }
 
-function formatAppServerProbePlain(result: CodexAppServerProbeResult): string {
-  if (!result.available || !result.initialized) {
-    return `unavailable${result.error ? ` (${result.error})` : ""}`;
+function formatRuntimeStatusPlain(status: CodexRuntimeStatus): string {
+  if (!status.appServerEnabled) {
+    return "disabled (SDK fallback)";
   }
 
-  const parts = ["initialized"];
-  parts.push(result.threadReadable ? `probe thread ${result.threadStatus ?? "readable"}` : "probe thread unreadable");
-  parts.push(`approval ${result.approvalBridge}`);
-  if (result.tokenUsage) {
-    parts.push(`usage ${formatProbeUsage(result.tokenUsage)}`);
-  }
-  if (result.error) {
-    parts.push(`note ${result.error}`);
-  }
+  const parts = [
+    status.appServerRunning ? "process running" : "process not started",
+    status.appServerInitialized ? "initialized" : "not initialized",
+    status.currentTurnId ? `turn ${status.currentTurnId}` : undefined,
+    `notifications ${status.recentNotificationCount}`,
+    status.recentProblem ? `last ${status.recentProblem}` : undefined,
+  ].filter((part): part is string => Boolean(part));
   return parts.join(" · ");
 }
 
-function formatProbeUsage(usage: NonNullable<CodexAppServerProbeResult["tokenUsage"]>): string {
-  const total = usage.totalTokens ?? "?";
-  const input = usage.inputTokens ?? "?";
-  const output = usage.outputTokens ?? "?";
-  const window = usage.modelContextWindow ?? "?";
-  return `total ${total}, in ${input}, out ${output}, window ${window}`;
+function renderCodexStatusDetailsPlain(details: CodexStatusDetails): string[] {
+  const lines: string[] = [];
+  if (details.account) {
+    lines.push(`Account: ${formatAccountStatus(details.account)}`);
+  }
+  if (details.thread) {
+    if (details.thread.sessionId) {
+      lines.push(`Session: ${details.thread.sessionId}`);
+    }
+    if (details.thread.cliVersion || details.thread.source) {
+      lines.push(
+        `Thread source: ${[details.thread.source, details.thread.cliVersion].filter(Boolean).join(" · ")}`,
+      );
+    }
+    if (details.thread.activePermissionProfile) {
+      lines.push(`Permission profile: ${details.thread.activePermissionProfile}`);
+    }
+    if (details.thread.approvalsReviewer) {
+      lines.push(`Approvals reviewer: ${details.thread.approvalsReviewer}`);
+    }
+    if (details.thread.instructionSources.length > 0) {
+      lines.push(`Agents.md: ${details.thread.instructionSources.join(", ")}`);
+    }
+  }
+  for (const rateLimit of details.rateLimits) {
+    lines.push(...formatRateLimitPlain(rateLimit));
+  }
+  if (details.error) {
+    lines.push(`Status detail warning: ${details.error}`);
+  }
+  return lines;
+}
+
+function renderCodexStatusDetailsHTML(details: CodexStatusDetails): string[] {
+  const lines: string[] = [];
+  if (details.account) {
+    lines.push(`<b>Account:</b> <code>${escapeHTML(formatAccountStatus(details.account))}</code>`);
+  }
+  if (details.thread) {
+    if (details.thread.sessionId) {
+      lines.push(`<b>Session:</b> <code>${escapeHTML(details.thread.sessionId)}</code>`);
+    }
+    if (details.thread.cliVersion || details.thread.source) {
+      lines.push(
+        `<b>Thread source:</b> <code>${escapeHTML([details.thread.source, details.thread.cliVersion].filter(Boolean).join(" · "))}</code>`,
+      );
+    }
+    if (details.thread.activePermissionProfile) {
+      lines.push(`<b>Permission profile:</b> <code>${escapeHTML(details.thread.activePermissionProfile)}</code>`);
+    }
+    if (details.thread.approvalsReviewer) {
+      lines.push(`<b>Approvals reviewer:</b> <code>${escapeHTML(details.thread.approvalsReviewer)}</code>`);
+    }
+    if (details.thread.instructionSources.length > 0) {
+      lines.push(`<b>Agents.md:</b> <code>${escapeHTML(details.thread.instructionSources.join(", "))}</code>`);
+    }
+  }
+  for (const rateLimit of details.rateLimits) {
+    lines.push(...formatRateLimitHTML(rateLimit));
+  }
+  if (details.error) {
+    lines.push(`<b>Status detail warning:</b> <code>${escapeHTML(details.error)}</code>`);
+  }
+  return lines;
+}
+
+function formatAccountStatus(account: NonNullable<CodexStatusDetails["account"]>): string {
+  if (account.email) {
+    return `${account.email}${account.planType ? ` (${account.planType})` : ""}`;
+  }
+  if (account.type === "none") {
+    return account.requiresOpenaiAuth ? "not authenticated" : "none";
+  }
+  return account.planType ? `${account.type} (${account.planType})` : account.type;
+}
+
+function formatRateLimitPlain(limit: CodexStatusDetails["rateLimits"][number]): string[] {
+  const name = limit.limitName ?? limit.limitId ?? "Codex";
+  return [
+    limit.primary ? `${name} 5h limit: ${formatRateLimitWindow(limit.primary)}` : undefined,
+    limit.secondary ? `${name} weekly limit: ${formatRateLimitWindow(limit.secondary)}` : undefined,
+  ].filter((line): line is string => Boolean(line));
+}
+
+function formatRateLimitHTML(limit: CodexStatusDetails["rateLimits"][number]): string[] {
+  const name = limit.limitName ?? limit.limitId ?? "Codex";
+  return [
+    limit.primary
+      ? `<b>${escapeHTML(name)} 5h limit:</b> <code>${escapeHTML(formatRateLimitWindow(limit.primary))}</code>`
+      : undefined,
+    limit.secondary
+      ? `<b>${escapeHTML(name)} weekly limit:</b> <code>${escapeHTML(formatRateLimitWindow(limit.secondary))}</code>`
+      : undefined,
+  ].filter((line): line is string => Boolean(line));
+}
+
+function formatRateLimitWindow(window: NonNullable<CodexStatusDetails["rateLimits"][number]["primary"]>): string {
+  const reset = window.resetsAt ? ` · resets ${formatUnixTimestamp(window.resetsAt)}` : "";
+  const duration = window.windowDurationMins ? ` · window ${formatLimitDuration(window.windowDurationMins)}` : "";
+  return `${Math.round(window.leftPercent)}% left (${Math.round(window.usedPercent)}% used)${duration}${reset}`;
+}
+
+function formatRateLimitsCompact(limits: CodexStatusDetails["rateLimits"]): string[] {
+  if (limits.length === 0) {
+    return [];
+  }
+
+  const ordered = [...limits].sort((left, right) => {
+    const leftName = left.limitName ?? left.limitId ?? "";
+    const rightName = right.limitName ?? right.limitId ?? "";
+    if (leftName === "codex") return -1;
+    if (rightName === "codex") return 1;
+    return leftName.localeCompare(rightName);
+  });
+
+  return ordered.flatMap((limit) => {
+    const name = shortenLimitName(limit.limitName ?? limit.limitId ?? "Codex");
+    return [
+      limit.primary ? `${name} 5h: ${formatRateLimitWindowCompact(limit.primary)}` : undefined,
+      limit.secondary ? `${name} week: ${formatRateLimitWindowCompact(limit.secondary)}` : undefined,
+    ].filter((line): line is string => Boolean(line));
+  });
+}
+
+function formatRateLimitWindowCompact(
+  window: NonNullable<CodexStatusDetails["rateLimits"][number]["primary"]>,
+): string {
+  const reset = window.resetsAt ? ` · reset ${formatUnixTimestampShort(window.resetsAt)}` : "";
+  return `${Math.round(window.leftPercent)}% left${reset}`;
+}
+
+function shortenLimitName(name: string): string {
+  if (name.toLowerCase() === "codex") {
+    return "Codex";
+  }
+  return name
+    .replace(/^gpt-/i, "GPT-")
+    .replace(/-codex-/i, " Codex ")
+    .replace(/-/g, " ");
+}
+
+function shortId(value: string | null | undefined): string {
+  if (!value) {
+    return "(none)";
+  }
+  if (value.length <= 13) {
+    return value;
+  }
+  return `${value.slice(0, 8)}...${value.slice(-4)}`;
+}
+
+function summarizeAppServerStatus(value: string): string {
+  return value
+    .replace("process running", "running")
+    .replace("process not started", "not started")
+    .replace("notifications ", "events ");
+}
+
+function summarizeApprovalBridge(value: string, approvalPolicy: string): string {
+  if (approvalPolicy === "never") {
+    return "not needed";
+  }
+  if (value.includes("Telegram approval enabled")) {
+    return "Telegram";
+  }
+  return value;
+}
+
+function formatAgentsSummary(paths: string[]): string {
+  if (paths.length === 0) {
+    return "";
+  }
+  const names = paths.map((entry) => entry.replace(/^\/home\/[^/]+/, "~"));
+  return names.length <= 2 ? names.join(", ") : `${names.slice(0, 2).join(", ")} +${names.length - 2}`;
+}
+
+function formatUnixTimestamp(value: number): string {
+  const millis = value > 10_000_000_000 ? value : value * 1000;
+  return new Date(millis).toLocaleString("en-US", {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function formatUnixTimestampShort(value: number): string {
+  const millis = value > 10_000_000_000 ? value : value * 1000;
+  return new Date(millis).toLocaleString("en-US", {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function formatLimitDuration(minutes: number): string {
+  if (minutes < 60) {
+    return `${minutes}m`;
+  }
+  const hours = minutes / 60;
+  return Number.isInteger(hours) ? `${hours}h` : `${minutes}m`;
 }
 
 function formatElapsedDuration(durationMs: number): string {

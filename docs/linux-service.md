@@ -27,20 +27,20 @@ Do not use `.env.default`. If it exists, move its values into `.env` and delete 
 scripts/telecodex-service.sh start
 ```
 
-In single-bot mode the script reads only `.env`. If no `.env.main`, `.env.second`, or other instance files exist, commands without an instance target the single `telecodex.service`.
+In single-bot mode the script reads only `.env`. If no `.env.first`, `.env.second`, or other instance files exist, commands without an instance target the single `telecodex.service`.
 
 ## Multiple bots
 
 Each bot should use a separate env file and systemd instance:
 
 ```bash
-scripts/telecodex-service.sh add main
+scripts/telecodex-service.sh add first
 scripts/telecodex-service.sh add second
 scripts/telecodex-service.sh add third
-scripts/telecodex-service.sh edit main
+scripts/telecodex-service.sh edit first
 scripts/telecodex-service.sh edit second
 scripts/telecodex-service.sh edit third
-scripts/telecodex-service.sh start main
+scripts/telecodex-service.sh start first
 scripts/telecodex-service.sh start second
 scripts/telecodex-service.sh start third
 ```
@@ -48,7 +48,7 @@ scripts/telecodex-service.sh start third
 Result:
 
 ```text
-telecodex@main.service    -> .env.main
+telecodex@first.service   -> .env.first
 telecodex@second.service  -> .env.second
 telecodex@third.service   -> .env.third
 ```
@@ -63,10 +63,10 @@ Each non-default instance stores Telegram context metadata separately at `.telec
 
 ```bash
 scripts/telecodex-service.sh list
-scripts/telecodex-service.sh status main
-scripts/telecodex-service.sh logs main
-scripts/telecodex-service.sh restart main
-scripts/telecodex-service.sh stop main
+scripts/telecodex-service.sh status first
+scripts/telecodex-service.sh logs first
+scripts/telecodex-service.sh restart first
+scripts/telecodex-service.sh stop first
 ```
 
 Use `--all` only when you intend to affect every configured instance:
@@ -81,13 +81,13 @@ scripts/telecodex-service.sh stop --all
 Updates require an explicit instance or `--all`:
 
 ```bash
-scripts/telecodex-service.sh update main
+scripts/telecodex-service.sh update first
 scripts/telecodex-service.sh update --all
 ```
 
 `update` installs dependencies, rebuilds `dist/`, and restarts the selected instance(s). During update, the script writes `.telecodex/service-update.lock` with the running PID, target, command, and start time so other agents/scripts can avoid colliding.
 
-`/service_update` from Telegram updates the current process instance using `TELECODEX_INSTANCE`. In single-bot mode this is `default`; in multi-bot mode it is the systemd instance name such as `main`, `second`, or `third`.
+`/service_update` from Telegram updates the current process instance using `TELECODEX_INSTANCE`. In single-bot mode this is `default`; in multi-bot mode it is the systemd instance name such as `first`, `second`, or `third`.
 
 ## Edit and remove
 
@@ -104,7 +104,7 @@ scripts/telecodex-service.sh remove review --delete-env
 ```bash
 scripts/telecodex-service.sh bin-install
 telecodex-service list
-telecodex-service update main
+telecodex-service update first
 ```
 
 This registers `~/.local/bin/telecodex-service`. If `~/.local/bin` is not in `PATH`, the script prints an instruction and does not edit shell profiles automatically.
@@ -132,5 +132,7 @@ loginctl disable-linger "$USER"
 ## Notes
 
 - `ENABLE_LIFECYCLE_NOTIFICATIONS=true` sends start/stop notifications to private users and `TELEGRAM_CHANNEL_ID` when configured.
+- `ENABLE_CODEX_APP_SERVER_RUNTIME=true` is recommended for tool streaming, approval requests, status details, and native compact.
+- Auto compact options such as `AUTO_COMPACT_ENABLED` and `AUTO_COMPACT_CONTEXT_THRESHOLD` belong in each `.env.<instance>` file when using multiple bots.
 - If your Node binary is not available through `/usr/bin/env node`, edit the unit files before installing.
 - Docker remains available for isolated deployment, but host service mode is recommended for a personal development machine.

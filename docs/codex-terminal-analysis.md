@@ -2,11 +2,11 @@
 
 ## Summary
 
-TeleCodex uses the Codex SDK, not an interactive Codex terminal UI. Work started through Telegram can be persisted as a Codex thread, but it will not appear as live output inside an already-open `codex` terminal session.
+TeleCodex uses Codex app-server, not an interactive Codex terminal UI. Work started through Telegram can be persisted as a Codex thread, but it will not appear as live output inside an already-open `codex` terminal session.
 
 ## Why terminal output is missing
 
-The SDK starts Codex as a subprocess and consumes structured stream events such as agent messages, tool calls, file changes, and turn completion. TeleCodex renders those events into Telegram messages.
+TeleCodex starts Codex app-server as a subprocess and consumes structured stream events such as agent messages, tool calls, file changes, approvals, token usage, and turn completion. TeleCodex renders those events into Telegram messages.
 
 There is no attached interactive terminal UI in this flow, so the normal Codex terminal screen does not receive:
 
@@ -19,7 +19,7 @@ Those outputs exist in the TeleCodex process and Telegram, not in a separate Cod
 
 ## What is still shared
 
-The important shared object is the Codex thread id. TeleCodex stores and resumes Codex threads through the SDK, and `/handback` prints:
+The important shared object is the Codex thread id. TeleCodex stores and resumes Codex threads through app-server, and `/handback` prints:
 
 ```bash
 cd '/path/to/project' && codex resume '<thread-id>'

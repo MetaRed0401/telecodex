@@ -14,6 +14,8 @@ export interface CodexAppServerClientOptions {
   requestHandler?: AppServerRequestHandler;
 }
 
+const NOTIFICATION_BUFFER_LIMIT = 200;
+
 type PendingRequest = {
   method: string;
   resolve: (value: unknown) => void;
@@ -124,6 +126,10 @@ export class CodexAppServerClient {
     return this.stderrBuffer;
   }
 
+  isRunning(): boolean {
+    return this.child !== null;
+  }
+
   close(): void {
     for (const [id, pending] of this.pending) {
       clearTimeout(pending.timer);
@@ -176,6 +182,9 @@ export class CodexAppServerClient {
     if (typeof message.method === "string") {
       const notification = { method: message.method, params: message.params };
       this.notifications.push(notification);
+      if (this.notifications.length > NOTIFICATION_BUFFER_LIMIT) {
+        this.notifications.splice(0, this.notifications.length - NOTIFICATION_BUFFER_LIMIT);
+      }
       for (const handler of this.notificationHandlers) {
         handler(notification);
       }
