@@ -1,14 +1,17 @@
 import { createBot, registerCommands } from "./bot.js";
+import { markInterruptedOperations, type ActiveOperationRecord } from "./active-operations.js";
 import { checkAuthStatus } from "./codex-auth.js";
 import { findLaunchProfile, formatLaunchProfileBehavior } from "./codex-launch.js";
-import { loadConfig } from "./config.js";
+import { loadConfig, type TeleCodexConfig } from "./config.js";
+import { escapeHTML } from "./format.js";
 import { SessionRegistry } from "./session-registry.js";
 
 let registry: SessionRegistry | undefined;
 let bot: ReturnType<typeof createBot> | undefined;
+let config: TeleCodexConfig | undefined;
 
 try {
-  const config = loadConfig();
+  config = loadConfig();
   registry = new SessionRegistry(config);
   bot = createBot(config, registry);
   await registerCommands(bot);
@@ -33,6 +36,8 @@ try {
     }
   }
   console.log("Session mode: per Telegram context");
+  await notifyLifecycle("started");
+  await notifyInterruptedOperations();
 } catch (error) {
   const message = error instanceof Error ? error.message : String(error);
   console.error(`Failed to start TeleCodex: ${message}`);
@@ -47,14 +52,15 @@ const shutdown = (signal: NodeJS.Signals) => {
   }
   shuttingDown = true;
 
-  console.log(`Received ${signal}, shutting down TeleCodex...`);
-  if (bot) bot.stop();
-
-  setTimeout(() => {
+  void (async () => {
+    console.log(`Received ${signal}, shutting down TeleCodex...`);
+    await notifyLifecycle("stopping", signal);
+    if (bot) bot.stop();
+  })().finally(() => {
     registry?.disposeAll();
     console.log("TeleCodex stopped.");
     process.exit(0);
-  }, 500);
+  });
 };
 
 process.once("SIGINT", () => shutdown("SIGINT"));
@@ -95,3 +101,104 @@ async function startPolling(): Promise<void> {
 }
 
 await startPolling();
+
+async function notifyLifecycle(event: "started" | "stopping", signal?: NodeJS.Signals): Promise<void> {
+  if (!bot || !config?.enableLifecycleNotifications) {
+    return;
+  }
+
+  const instance = process.env.TELECODEX_INSTANCE?.trim() || "default";
+  const lines =
+    event === "started"
+      ? [
+          "<b>👋 TeleCodex is online.</b>",
+          "<i>The Telegram bridge is connected and ready.</i>",
+          "",
+          `<b>Instance:</b> <code>${escapeHTML(instance)}</code>`,
+          `<b>Workspace:</b> <code>${escapeHTML(config.workspace)}</code>`,
+          `<b>Sandbox:</b> <code>${escapeHTML(config.codexSandboxMode)}</code>`,
+          `<b>Approval:</b> <code>${escapeHTML(config.codexApprovalPolicy)}</code>`,
+          "",
+          "Send <code>/start</code> or <code>/status</code> to check the bot.",
+        ]
+      : [
+          "<b>TeleCodex is stopping.</b>",
+          signal ? `<b>Signal:</b> <code>${escapeHTML(signal)}</code>` : undefined,
+          `<b>Instance:</b> <code>${escapeHTML(instance)}</code>`,
+          `<b>Workspace:</b> <code>${escapeHTML(config.workspace)}</code>`,
+        ];
+
+  const message = lines.filter((line): line is string => Boolean(line)).join("\n");
+  const chatIds = new Set(config.telegramAllowedUserIds);
+  if (config.telegramChannelId !== undefined) {
+    chatIds.add(config.telegramChannelId);
+  }
+
+  for (const chatId of chatIds) {
+    try {
+      await withTimeout(bot.api.sendMessage(chatId, message, { parse_mode: "HTML" }), 1500);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      console.warn(`Failed to send lifecycle notification to ${chatId}: ${detail}`);
+    }
+  }
+}
+
+async function notifyInterruptedOperations(): Promise<void> {
+  if (!bot || !config) {
+    return;
+  }
+
+  const interrupted = markInterruptedOperations(config);
+  for (const operation of interrupted) {
+    if (operation.statusMessageId) {
+      await bot.api.deleteMessage(operation.chatId, operation.statusMessageId).catch(() => undefined);
+    }
+
+    const message = renderInterruptedOperationMessage(operation);
+    try {
+      await withTimeout(
+        bot.api.sendMessage(operation.chatId, message, {
+          parse_mode: "HTML",
+          ...(operation.messageThreadId ? { message_thread_id: operation.messageThreadId } : {}),
+        }),
+        1500,
+      );
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      console.warn(`Failed to send interrupted operation notification to ${operation.chatId}: ${detail}`);
+    }
+  }
+}
+
+function renderInterruptedOperationMessage(operation: ActiveOperationRecord): string {
+  const title = operation.operation === "compact" ? "compact" : "Codex turn";
+  return [
+    "<b>TeleCodex restarted during active work.</b>",
+    `Previous <code>${escapeHTML(title)}</code> may have been interrupted.`,
+    "",
+    `<b>Thread:</b> <code>${escapeHTML(operation.threadId ?? "(not started yet)")}</code>`,
+    `<b>Workspace:</b> <code>${escapeHTML(operation.workspace)}</code>`,
+    operation.promptSummary ? `<b>Last user:</b> <code>${escapeHTML(operation.promptSummary)}</code>` : undefined,
+    "",
+    "The thread metadata is preserved. Use <code>/status</code>, <code>/reconnect</code>, <code>/retry</code>, or send a new prompt to continue.",
+  ]
+    .filter((line): line is string => Boolean(line))
+    .join("\n");
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Timed out")), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
+  }
+}
